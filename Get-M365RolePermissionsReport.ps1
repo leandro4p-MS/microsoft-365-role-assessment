@@ -473,26 +473,26 @@ function Export-HtmlReport([string]$Path, $Summary, $UserSummary) {
     [void]$sb.Append(@"
 <!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>Relatório de Permissões - Entra / Defender / Purview</title>
 <style>
-body{font-family:Segoe UI,Arial,sans-serif;margin:0;background:#f5f6fa;color:#222}
-header{background:#FCFC30;color:#1B2A6B;padding:18px 28px;border-bottom:5px solid #465EFF}header h1{margin:0;font-size:22px;color:#1B2A6B}header p{margin:4px 0 0;font-size:13px;color:#1B2A6B}
+body{font-family:Segoe UI,Arial,sans-serif;margin:0;background:#f5f6f7;color:#23272b}
+header{background:#252b31;color:#fff;padding:18px 28px}header h1{margin:0;font-size:22px}header p{margin:4px 0 0;font-size:13px;color:#cbd2d8}
 main{padding:20px 28px}
 .cards{display:flex;gap:14px;flex-wrap:wrap;margin-bottom:18px}
-.card{background:#fff;border-radius:8px;padding:14px 18px;min-width:210px;box-shadow:0 1px 3px rgba(0,0,0,.12);border-top:5px solid #FCFC30}
-.card h3{margin:0 0 8px;font-size:15px;color:#465EFF}.card div{font-size:13px;line-height:1.6}
-.tabs{display:flex;gap:6px;margin:10px 0}.tabs button{border:0;padding:8px 16px;border-radius:6px 6px 0 0;background:#e4e7f5;color:#1B2A6B;cursor:pointer;font-size:14px}
-.tabs button.active{background:#465EFF;color:#FCFC30;font-weight:600}
-.panel{display:none;background:#fff;padding:16px;border-radius:0 8px 8px 8px;box-shadow:0 1px 3px rgba(0,0,0,.12);border-top:3px solid #465EFF}.panel.active{display:block}
-#q{width:420px;padding:8px 10px;border:1px solid #b9c3d0;border-radius:6px;font-size:14px}#q:focus{outline:2px solid #465EFF;border-color:#465EFF}
+.card{background:#fff;border:1px solid #d5dadf;border-radius:8px;padding:14px 18px;min-width:210px}
+.card h3{margin:0 0 8px;font-size:15px;color:#23272b}.card div{font-size:13px;line-height:1.6}
+.tabs{display:flex;gap:6px;margin:10px 0}.tabs button{border:0;padding:8px 16px;border-radius:6px 6px 0 0;background:#eceff1;color:#37424b;cursor:pointer;font-size:14px}
+.tabs button.active{background:#37424b;color:#fff;font-weight:600}
+.panel{display:none;background:#fff;padding:16px;border:1px solid #d5dadf;border-radius:0 8px 8px 8px}.panel.active{display:block}
+#q{width:420px;padding:8px 10px;border:1px solid #aeb8bf;border-radius:6px;font-size:14px}#q:focus{outline:2px solid #46515b;border-color:#46515b}
 details{border:1px solid #dde3ea;border-radius:6px;margin:8px 0;background:#fff}
-details.rg>summary{border-left:5px solid #FCFC30}details.rg[open]>summary{background:#FEFED6}
-summary{padding:9px 12px;cursor:pointer;font-weight:600;color:#1B2A6B}summary .meta{font-weight:400;color:#555;font-size:12px;margin-left:8px}
+details.rg[open]>summary{background:#f1f3f5}
+summary{padding:9px 12px;cursor:pointer;font-weight:600;color:#23272b}summary .meta{font-weight:400;color:#555;font-size:12px;margin-left:8px}
 .body{padding:4px 14px 12px}.desc{color:#555;font-size:13px;margin:6px 0}
 table{border-collapse:collapse;width:100%;font-size:12.5px;margin:6px 0}th,td{border:1px solid #dde3ea;padding:5px 7px;text-align:left;vertical-align:top}
-th{background:#FCFC30;color:#1B2A6B}tr:nth-child(even) td{background:#fafbff}
-.tag{display:inline-block;padding:1px 7px;border-radius:10px;font-size:11px;background:#e4e7ff;color:#1B2A6B}
-.tag.el{background:#FEFEB0;color:#5c5200}.tag.pim{background:#e6f5e9;color:#1e6b2f}
+th{background:#eceff1;color:#23272b}tr:nth-child(even) td{background:#f7f8f9}
+.tag{display:inline-block;padding:1px 7px;border-radius:10px;font-size:11px;background:#eceff1;color:#37424b}
+.tag.el{background:#fff4ce;color:#8a5300}.tag.pim{background:#e6f5e9;color:#1e6b2f}
 .perm{font-family:Consolas,monospace;font-size:11.5px;color:#333;max-height:220px;overflow:auto;white-space:pre-line}
-.warn{background:#FEFED6;border-left:4px solid #465EFF;padding:8px 12px;margin:6px 0;font-size:13px}
+.warn{background:#fff4ce;border-left:4px solid #8a5300;padding:8px 12px;margin:6px 0;font-size:13px}
 </style></head><body>
 <header><h1>Relatório de Permissões Administrativas &mdash; Entra ID, Defender XDR e Purview</h1>
 <p>Gerado em $(Get-Date -Format 'dd/MM/yyyy HH:mm') | Tenant: $(& $e $tenant) | Workloads: $(& $e ($Workloads -join ', '))</p></header><main>
@@ -588,9 +588,9 @@ function Export-ExcelReport([string]$Path, $Summary, $UserSummary) {
             $ws = $pkg.Workbook.Worksheets[$name]
             $hdr = $ws.Cells[1, 1, 1, $ws.Dimension.End.Column].Style
             $hdr.Fill.PatternType = [OfficeOpenXml.Style.ExcelFillStyle]::Solid
-            $hdr.Fill.BackgroundColor.SetColor([System.Drawing.Color]::FromArgb(0xFC, 0xFC, 0x30))
-            $hdr.Font.Color.SetColor([System.Drawing.Color]::FromArgb(0x1B, 0x2A, 0x6B))
-            $ws.TabColor = [System.Drawing.Color]::FromArgb(0xFC, 0xFC, 0x30)
+            $hdr.Fill.BackgroundColor.SetColor([System.Drawing.Color]::FromArgb(0xEC, 0xEF, 0xF1))
+            $hdr.Font.Color.SetColor([System.Drawing.Color]::FromArgb(0x23, 0x27, 0x2B))
+            $ws.TabColor = [System.Drawing.Color]::FromArgb(0x56, 0x63, 0x6D)
             Close-ExcelPackage $pkg
         }
         return $Path
