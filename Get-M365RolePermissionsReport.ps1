@@ -1,33 +1,36 @@
 ﻿<#
 .SYNOPSIS
-    Inventário de permissões administrativas (RBAC) no Microsoft Entra ID, Microsoft Defender XDR e Microsoft Purview.
+    Inventories administrative permissions (RBAC) in Microsoft Entra ID, Microsoft Defender XDR, and Microsoft Purview.
 
 .DESCRIPTION
-    Coleta, para cada workload:
-      - Entra ID   : roles de diretório (built-in e custom), ações permitidas (allowedResourceActions),
-                     atribuições ativas (permanentes e ativadas via PIM), atribuições elegíveis (PIM) e escopo (tenant / AU).
-      - Defender   : Defender XDR Unified RBAC (Graph beta /roleManagement/defender) - roles custom,
-                     permissões, atribuições, membros e escopos (data sources / device groups).
-      - Purview    : Role groups do Security & Compliance (Get-RoleGroup), roles de cada role group e membros
-                     (Get-RoleGroupMember). Esses role groups também são os "Email & collaboration roles" do portal do Defender.
+    Collects the following data:
+      - Entra ID: built-in and custom directory roles, allowed resource actions, active and eligible
+        assignments, PIM activation status where available, and scope.
+      - Defender: Defender XDR Unified RBAC (Graph beta /roleManagement/defender) role definitions,
+        permissions, assignments, members, and scope IDs.
+      - Purview: Security & Compliance role groups, their roles, and members from Get-RoleGroup
+        and Get-RoleGroupMember. These also appear as Email & collaboration roles in Defender.
 
-    Grupos atribuídos às roles são expandidos (membros transitivos) via Microsoft Graph.
+    The script uses Microsoft Graph to expand assigned groups into transitive members.
+    The PIM tab records current assignments and eligibility for Entra roles and directly assigned groups.
 
-    Saídas (na pasta -OutputPath):
-      - RolePermissionsReport_<data>.html  (relatório navegável, com busca)
-      - RolePermissionsReport_<data>.xlsx  (abas: Resumo, RoleGroups_Roles, Membros, PorUsuario, Avisos)
-        Se o módulo ImportExcel não estiver instalado, gera CSVs equivalentes.
+    Output in -OutputPath:
+      - RolePermissionsReport_<timestamp>.html (searchable report)
+      - RolePermissionsReport_<timestamp>.xlsx (Summary, RoleGroups_Roles, Members, ByUser, PIM, Warnings)
+        If ImportExcel is not installed, the script exports equivalent CSV files.
 
 .REQUIREMENTS
     Install-Module Microsoft.Graph.Authentication -Scope CurrentUser
     Install-Module ExchangeOnlineManagement        -Scope CurrentUser   (Purview)
     Install-Module ImportExcel                     -Scope CurrentUser   (Excel)
 
-    Permissões Graph (delegadas ou de aplicação):
+    Microsoft Graph permissions (delegated or application):
       RoleManagement.Read.Directory, RoleEligibilitySchedule.Read.Directory, RoleAssignmentSchedule.Read.Directory,
       RoleManagement.Read.Defender, Directory.Read.All
-    Purview: conta com role de leitura de role groups (ex.: Compliance Administrator, Global Reader, Organization Management).
-    PIM (elegíveis / ativados) requer Entra ID P2; sem P2 o script continua e registra um aviso.
+      PrivilegedEligibilitySchedule.Read.AzureADGroup and PrivilegedAssignmentSchedule.Read.AzureADGroup
+      (PIM for Groups; not requested with -SkipGroupPim).
+    Purview: an account authorized to read role groups and their members.
+    PIM data requires applicable licensing and read access. Failed queries are reported as warnings.
 
 .EXAMPLE
     .\Get-M365RolePermissionsReport.ps1
@@ -36,7 +39,7 @@
     .\Get-M365RolePermissionsReport.ps1 -Workloads Entra,Purview -OutputPath C:\Reports -IncludeEmptyRoles
 
 .EXAMPLE
-    # App-only (certificado)
+    # App-only (certificate)
     .\Get-M365RolePermissionsReport.ps1 -TenantId <tenantId> -ClientId <appId> -CertificateThumbprint <thumb> -Organization contoso.onmicrosoft.com
 #>
 [CmdletBinding()]
@@ -46,31 +49,33 @@ param(
 
     [string]$OutputPath = (Get-Location).Path,
 
-    # Inclui roles/role groups sem nenhum membro
+    # Includes roles and role groups without members
     [switch]$IncludeEmptyRoles,
 
-    # Não expande membros de grupos atribuídos às roles
+    # Do not expand members of assigned groups
     [switch]$SkipGroupExpansion,
+    [switch]$SkipGroupPim,
     [switch]$UseDeviceCode,
 
-    # Autenticação app-only (opcional)
+    # App-only authentication (optional)
     [string]$TenantId,
     [string]$ClientId,
     [string]$CertificateThumbprint,
-    # Domínio .onmicrosoft.com - obrigatório para Purview app-only
+    # .onmicrosoft.com domain required for Purview app-only authentication
     [string]$Organization,
 
-    # UPN para o login interativo do Purview (opcional)
+    # UPN for interactive Purview sign-in (optional)
     [string]$UserPrincipalName
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Off
 
-#region ---------- Estado ----------
+#region ---------- State ----------
 $script:RoleRows      = New-Object System.Collections.Generic.List[object]
 $script:MemberRows    = New-Object System.Collections.Generic.List[object]
 $script:Issues        = New-Object System.Collections.Generic.List[object]
+$script:PimRows       = New-Object System.Collections.Generic.List[object]
 $script:PrincipalById = @{}
 $script:GroupMembers  = @{}
 $script:AuNames       = @{}
@@ -83,11 +88,11 @@ function Write-Step([string]$Message) { Write-Host "[$(Get-Date -Format HH:mm:ss
 
 function Add-Issue([string]$Workload, [string]$Step, [string]$Message) {
     Write-Warning "[$Workload] $Step - $Message"
-    $script:Issues.Add([pscustomobject]@{ Workload = $Workload; Etapa = $Step; Mensagem = $Message })
+    $script:Issues.Add([pscustomobject]@{ Workload = $Workload; Step = $Step; Message = $Message })
 }
 
 function Limit-Text([string]$Text) {
-    if ($Text -and $Text.Length -gt $MaxCellLength) { return $Text.Substring(0, $MaxCellLength) + ' ...(truncado)' }
+    if ($Text -and $Text.Length -gt $MaxCellLength) { return $Text.Substring(0, $MaxCellLength) + ' ...(truncated)' }
     return $Text
 }
 
@@ -135,7 +140,7 @@ function Resolve-Principals([string[]]$Ids) {
     }
     foreach ($id in $pending) {
         if (-not $script:PrincipalById.ContainsKey($id)) {
-            $script:PrincipalById[$id] = [pscustomobject]@{ Id = $id; DisplayName = '(objeto excluído ou não encontrado)'; UPN = ''; Type = 'Unknown' }
+            $script:PrincipalById[$id] = [pscustomobject]@{ Id = $id; DisplayName = '(object deleted or not found)'; UPN = ''; Type = 'Unknown' }
         }
     }
 }
@@ -147,7 +152,7 @@ function Get-GroupTransitiveMembers([string]$GroupId, [string]$Workload) {
         $raw = Invoke-GraphPaged "v1.0/groups/$GroupId/transitiveMembers?`$select=id,displayName,userPrincipalName,mail,appId&`$top=999"
         $members = @($raw | Where-Object { $_.'@odata.type' -notlike '*group' } | ForEach-Object { New-PrincipalObject $_ })
     }
-    catch { Add-Issue $Workload 'Expansão de grupo' "Grupo $GroupId : $($_.Exception.Message)" }
+    catch { Add-Issue $Workload 'Group expansion' "Group ${GroupId}: $($_.Exception.Message)" }
     $script:GroupMembers[$GroupId] = $members
     return $members
 }
@@ -166,7 +171,7 @@ function Format-EntraScope([string]$ScopeId) {
     return $ScopeId
 }
 
-# Adiciona a linha do membro direto e, se for grupo, as linhas dos membros transitivos
+# Retain the direct assignment alongside any expanded group members.
 function Add-MemberRows {
     param($Base, $Principal)
     $script:MemberRows.Add([pscustomobject]([ordered]@{
@@ -214,17 +219,98 @@ function Add-RoleRow($Workload, $RoleGroup, $RoleGroupDescription, $Role, $RoleD
                 Permissions          = Limit-Text ($perms -join '; ')
             }))
 }
+
+function Add-PimRow {
+    param($Context, [string]$Path, [string]$State, $Instance, [string]$PrincipalId)
+    if (-not $PrincipalId -and $Instance) { $PrincipalId = $Instance.principalId }
+    $principal = if ($PrincipalId) { $script:PrincipalById[$PrincipalId] }
+    $access = switch ($Instance.accessId) {
+        'member' { 'Member' }
+        'owner'  { 'Owner' }
+        default  { $Instance.accessId }
+    }
+    $script:PimRows.Add([pscustomobject][ordered]@{
+        Workload        = $Context.Workload
+        RoleGroup       = $Context.RoleGroup
+        Scope           = $Context.Scope
+        AssignmentName  = $Context.AssignmentName
+        RoleAssignmentType = $Context.AssignmentType
+        AccessPath      = $Path
+        Group           = $Context.Group
+        GroupId         = $Context.GroupId
+        Status          = $State
+        GroupAccess     = $access
+        Principal       = $principal.DisplayName
+        PrincipalId     = $PrincipalId
+        StartDateTime   = $Instance.startDateTime
+        EndDateTime     = $Instance.endDateTime
+    })
+}
+
+function Get-GroupPimData {
+    $links = @($script:MemberRows | Where-Object { $_.MemberType -eq 'Group' -and -not $_.ViaGroup })
+    $pending = New-Object System.Collections.Generic.List[object]
+    foreach ($group in ($links | Group-Object MemberId)) {
+        $groupId = $group.Name
+        $observations = @(
+            foreach ($kind in @('eligibilityScheduleInstances', 'assignmentScheduleInstances')) {
+                $isEligibility = $kind -eq 'eligibilityScheduleInstances'
+                $source = if ($isEligibility) { 'Eligibility' } else { 'Active assignment' }
+                if ($SkipGroupPim) {
+                    @{ State = "${source}: not requested" }
+                    continue
+                }
+                if (-not $script:GraphReady -or -not $groupId) {
+                    @{ State = "${source}: not verified (Graph or group ID unavailable)" }
+                    continue
+                }
+                try {
+                    $filter = [uri]::EscapeDataString("groupId eq '$groupId'")
+                    $instances = Invoke-GraphPaged "v1.0/identityGovernance/privilegedAccess/group/${kind}?`$filter=$filter"
+                    if (-not $instances.Count) { @{ State = "${source}: no current instances observed" } }
+                    foreach ($i in $instances) {
+                        $state = if ($isEligibility) { 'Eligible' }
+                                 elseif ($i.assignmentType -eq 'Activated') { 'Active (PIM activated)' }
+                                 elseif ($i.assignmentType -eq 'Assigned') { 'Active (assigned)' }
+                                 else { 'Active (unknown assignment type)' }
+                        @{ State = $state; Instance = $i }
+                    }
+                } catch {
+                    Add-Issue 'PIM for Groups' $source "Group ${groupId}: $($_.Exception.Message)"
+                    @{ State = "${source}: not verified (query failed)" }
+                }
+            }
+        )
+        foreach ($link in $group.Group) {
+            $context = @{
+                Workload = $link.Workload; RoleGroup = $link.RoleGroup; Scope = $link.Scope
+                AssignmentName = $link.AssignmentName; AssignmentType = $link.AssignmentType
+                Group = $link.MemberDisplayName; GroupId = $link.MemberId
+            }
+            foreach ($o in $observations) {
+                $pending.Add(@{ Context = $context; Path = 'PIM for Groups'; State = $o.State; Instance = $o.Instance })
+            }
+        }
+    }
+    $ids = @($pending | ForEach-Object { $_.Instance.principalId } | Where-Object { $_ } | Select-Object -Unique)
+    try { Resolve-Principals $ids }
+    catch { Add-Issue 'PIM for Groups' 'Resolve identities' $_.Exception.Message }
+    foreach ($row in $pending) { Add-PimRow @row }
+}
 #endregion
 
-#region ---------- Conexões ----------
+#region ---------- Connections ----------
 function Connect-Graph {
     if (-not (Get-Module -ListAvailable Microsoft.Graph.Authentication)) {
-        throw 'Módulo Microsoft.Graph.Authentication não encontrado. Execute: Install-Module Microsoft.Graph.Authentication -Scope CurrentUser'
+        throw 'Microsoft.Graph.Authentication module not found. Run: Install-Module Microsoft.Graph.Authentication -Scope CurrentUser'
     }
     Import-Module Microsoft.Graph.Authentication
     $scopes = @('RoleManagement.Read.Directory', 'RoleEligibilitySchedule.Read.Directory', 'RoleAssignmentSchedule.Read.Directory',
         'RoleManagement.Read.Defender', 'Directory.Read.All')
-    # Evita reaproveitar token/contexto de outro tenant (cache em disco e login via WAM do Windows)
+    if (-not $SkipGroupPim) {
+        $scopes += @('PrivilegedEligibilitySchedule.Read.AzureADGroup', 'PrivilegedAssignmentSchedule.Read.AzureADGroup')
+    }
+    # Avoid reusing a context from another tenant through the token cache or Windows WAM.
     try { Disconnect-MgGraph -ErrorAction SilentlyContinue | Out-Null } catch {}
     $expectedTenant = $null
     if ($TenantId) {
@@ -234,7 +320,7 @@ function Connect-Graph {
                 $issuer = (Invoke-RestMethod "https://login.microsoftonline.com/$TenantId/v2.0/.well-known/openid-configuration").issuer
                 $expectedTenant = ($issuer -split '/')[3]
             }
-            catch { throw "Não foi possível resolver o tenant '$TenantId': $($_.Exception.Message)" }
+            catch { throw "Could not resolve tenant '$TenantId': $($_.Exception.Message)" }
         }
         if ((Get-Command Set-MgGraphOption -ErrorAction SilentlyContinue) -and (Get-Command Set-MgGraphOption).Parameters.ContainsKey('DisableLoginByWAM')) {
             Set-MgGraphOption -DisableLoginByWAM $true
@@ -249,63 +335,74 @@ function Connect-Graph {
     $ctx = Get-MgContext
     if ($expectedTenant -and $ctx.TenantId -ne $expectedTenant) {
         Disconnect-MgGraph | Out-Null
-        throw "Graph conectou no tenant $($ctx.TenantId), mas foi solicitado $expectedTenant. Use uma conta do tenant correto."
+        throw "Graph connected to tenant $($ctx.TenantId), but $expectedTenant was requested. Use an account from the expected tenant."
     }
-    Write-Step "Graph conectado: $($ctx.Account)$($ctx.AppName) | Tenant $($ctx.TenantId)"
+    Write-Step "Connected to Graph: $($ctx.Account)$($ctx.AppName) | Tenant $($ctx.TenantId)"
     $script:GraphReady = $true
 }
 
 function Connect-Purview {
     if (-not (Get-Module -ListAvailable ExchangeOnlineManagement)) {
-        throw 'Módulo ExchangeOnlineManagement não encontrado. Execute: Install-Module ExchangeOnlineManagement -Scope CurrentUser'
+        throw 'ExchangeOnlineManagement module not found. Run: Install-Module ExchangeOnlineManagement -Scope CurrentUser'
     }
     Import-Module ExchangeOnlineManagement
     if ($ClientId -and $CertificateThumbprint) {
-        if (-not $Organization) { throw 'Para Purview app-only informe -Organization (ex.: contoso.onmicrosoft.com).' }
+        if (-not $Organization) { throw 'Purview app-only authentication requires -Organization (for example, contoso.onmicrosoft.com).' }
         Connect-IPPSSession -AppId $ClientId -CertificateThumbprint $CertificateThumbprint -Organization $Organization -ShowBanner:$false
     }
     elseif ($UserPrincipalName) { Connect-IPPSSession -UserPrincipalName $UserPrincipalName -ShowBanner:$false }
     else { Connect-IPPSSession -ShowBanner:$false }
-    Write-Step 'Security & Compliance PowerShell conectado.'
+    Write-Step 'Connected to Security & Compliance PowerShell.'
 }
 #endregion
 
-#region ---------- Coleta: Entra ----------
+#region ---------- Collection: Entra ----------
 function Get-EntraData {
     $wl = 'Entra'
-    Write-Step 'Entra: lendo definições de roles...'
+    Write-Step 'Entra: reading role definitions...'
     $defs = Invoke-GraphPaged 'v1.0/roleManagement/directory/roleDefinitions'
     $defById = @{}
     foreach ($d in $defs) { $defById[$d.id] = $d }
 
-    Write-Step 'Entra: lendo atribuições ativas...'
+    Write-Step 'Entra: reading active assignments...'
     $active = Invoke-GraphPaged 'v1.0/roleManagement/directory/roleAssignments'
 
-    # Diferencia permanente x ativado via PIM
-    $activatedKeys = @{}
+    $scheduleByAssignmentId = @{}
+    $activeSchedulesRead = $false
     try {
         $inst = Invoke-GraphPaged 'v1.0/roleManagement/directory/roleAssignmentScheduleInstances'
         foreach ($i in $inst) {
-            if ($i.assignmentType -eq 'Activated') { $activatedKeys["$($i.roleDefinitionId)|$($i.principalId)|$($i.directoryScopeId)"] = $i.endDateTime }
+            if ($i.roleAssignmentOriginId) { $scheduleByAssignmentId[$i.roleAssignmentOriginId] = $i }
         }
+        $activeSchedulesRead = $true
     }
-    catch { Add-Issue $wl 'PIM (ativações)' "Não foi possível diferenciar ativações PIM: $($_.Exception.Message)" }
+    catch { Add-Issue $wl 'PIM activations' "Could not identify PIM activations: $($_.Exception.Message)" }
 
-    Write-Step 'Entra: lendo atribuições elegíveis (PIM)...'
+    Write-Step 'Entra: reading eligible PIM assignments...'
     $eligible = @()
-    try { $eligible = Invoke-GraphPaged 'v1.0/roleManagement/directory/roleEligibilityScheduleInstances' }
-    catch { Add-Issue $wl 'PIM (elegíveis)' "Elegíveis não coletados (requer Entra ID P2 e RoleEligibilitySchedule.Read.Directory): $($_.Exception.Message)" }
+    $eligibilityRead = $false
+    try {
+        $eligible = Invoke-GraphPaged 'v1.0/roleManagement/directory/roleEligibilityScheduleInstances'
+        $eligibilityRead = $true
+    }
+    catch { Add-Issue $wl 'PIM eligibility' "Could not read eligible assignments. Check PIM licensing and RoleEligibilitySchedule.Read.Directory: $($_.Exception.Message)" }
 
     Resolve-Principals (@($active | ForEach-Object principalId) + @($eligible | ForEach-Object principalId))
 
     $assignments = @()
     foreach ($a in $active) {
-        $key = "$($a.roleDefinitionId)|$($a.principalId)|$($a.directoryScopeId)"
-        if ($activatedKeys.ContainsKey($key)) { $type = "Ativo (PIM ativado até $($activatedKeys[$key]))" } else { $type = 'Ativo (permanente)' }
-        $assignments += [pscustomobject]@{ RoleId = $a.roleDefinitionId; PrincipalId = $a.principalId; Scope = $a.directoryScopeId; Type = $type }
+        $instance = $scheduleByAssignmentId[$a.id]
+        $type = if (-not $activeSchedulesRead) { 'Active (PIM not verified)' }
+                elseif ($instance.assignmentType -eq 'Activated') { 'Active (PIM activated)' }
+                elseif ($instance.assignmentType -eq 'Assigned' -and $instance.endDateTime) { 'Active (time-limited assignment)' }
+                elseif ($instance.assignmentType -eq 'Assigned') { 'Active (no end date reported)' }
+                else { 'Active (no linked PIM instance)' }
+        $scope = if ($a.appScopeId) { "App: $($a.appScopeId)" } else { Format-EntraScope $a.directoryScopeId }
+        $assignments += [pscustomobject]@{ RoleId = $a.roleDefinitionId; PrincipalId = $a.principalId; Scope = $scope; Type = $type; Instance = $instance }
     }
     foreach ($e in $eligible) {
-        $assignments += [pscustomobject]@{ RoleId = $e.roleDefinitionId; PrincipalId = $e.principalId; Scope = $e.directoryScopeId; Type = 'Elegível (PIM)' }
+        $scope = if ($e.appScopeId) { "App: $($e.appScopeId)" } else { Format-EntraScope $e.directoryScopeId }
+        $assignments += [pscustomobject]@{ RoleId = $e.roleDefinitionId; PrincipalId = $e.principalId; Scope = $scope; Type = 'Eligible (PIM)'; Instance = $e }
     }
 
     $usedRoleIds = @($assignments | ForEach-Object RoleId | Select-Object -Unique)
@@ -318,23 +415,28 @@ function Get-EntraData {
     foreach ($a in $assignments) {
         $d = $defById[$a.RoleId]
         $roleName = $(if ($d) { $d.displayName } else { $a.RoleId })
-        $base = @{ Workload = $wl; RoleGroup = $roleName; Roles = $roleName; AssignmentType = $a.Type; AssignmentName = ''; Scope = (Format-EntraScope $a.Scope) }
+        $base = @{ Workload = $wl; RoleGroup = $roleName; Roles = $roleName; AssignmentType = $a.Type; AssignmentName = ''; Scope = $a.Scope }
         Add-MemberRows -Base $base -Principal $script:PrincipalById[$a.PrincipalId]
+        Add-PimRow -Context $base -Path 'PIM for Entra roles' -State $a.Type -Instance $a.Instance -PrincipalId $a.PrincipalId
     }
-    Write-Step "Entra: $($usedRoleIds.Count) roles com atribuição, $($assignments.Count) atribuições."
+    if (-not $eligibilityRead -or -not $eligible.Count) {
+        $state = if ($eligibilityRead) { 'Eligibility: no current instances observed' } else { 'Eligibility: not verified (query failed)' }
+        Add-PimRow -Context @{ Workload = $wl } -Path 'PIM for Entra roles' -State $state
+    }
+    Write-Step "Entra: $($usedRoleIds.Count) roles with assignments, $($assignments.Count) assignments."
 }
 #endregion
 
-#region ---------- Coleta: Defender XDR (Unified RBAC) ----------
+#region ---------- Collection: Defender XDR (Unified RBAC) ----------
 function Get-DefenderData {
     $wl = 'Defender'
-    Write-Step 'Defender: lendo roles do Defender XDR Unified RBAC (Graph beta)...'
+    Write-Step 'Defender: reading Defender XDR Unified RBAC roles (Graph beta)...'
     try {
         $defs = Invoke-GraphPaged 'beta/roleManagement/defender/roleDefinitions'
         $assigns = Invoke-GraphPaged 'beta/roleManagement/defender/roleAssignments'
     }
     catch {
-        Add-Issue $wl 'Unified RBAC' "Falha ao ler /roleManagement/defender (Unified RBAC ativo? permissão RoleManagement.Read.Defender?): $($_.Exception.Message)"
+        Add-Issue $wl 'Unified RBAC' "Could not read /roleManagement/defender. Check Unified RBAC activation and RoleManagement.Read.Defender: $($_.Exception.Message)"
         return
     }
 
@@ -355,28 +457,28 @@ function Get-DefenderData {
         $roleName = $(if ($d) { $d.displayName } else { $a.roleDefinitionId })
         $scopes = @(@($a.directoryScopeIds) + @($a.appScopeIds) | Where-Object { $_ } | Select-Object -Unique)
         $base = @{
-            Workload = $wl; RoleGroup = $roleName; Roles = $roleName; AssignmentType = 'Atribuição Unified RBAC'
-            AssignmentName = $a.displayName; Scope = $(if ($scopes.Count) { $scopes -join '; ' } else { 'Todos' })
+            Workload = $wl; RoleGroup = $roleName; Roles = $roleName; AssignmentType = 'Unified RBAC assignment'
+            AssignmentName = $a.displayName; Scope = $(if ($scopes.Count) { $scopes -join '; ' } else { 'All' })
         }
         foreach ($p in @($a.principalIds)) { Add-MemberRows -Base $base -Principal $script:PrincipalById[$p] }
     }
-    Write-Step "Defender: $($defs.Count) roles, $($assigns.Count) atribuições."
+    Write-Step "Defender: $($defs.Count) roles, $($assigns.Count) assignments."
     if ($defs.Count -eq 0) {
-        Add-Issue $wl 'Unified RBAC' 'Nenhuma role retornada pelo Unified RBAC do Defender XDR (sem roles customizadas criadas ou Unified RBAC não ativado). Roles de Email & collaboration aparecem na aba Purview.'
+        Add-Issue $wl 'Unified RBAC' 'Defender XDR Unified RBAC returned no roles. Check whether custom roles exist and whether Unified RBAC is active. Email & collaboration roles appear in the Purview tab.'
     }
 }
 #endregion
 
-#region ---------- Coleta: Purview (Security & Compliance) ----------
+#region ---------- Collection: Purview (Security & Compliance) ----------
 function Get-PurviewData {
     $wl = 'Purview'
-    Write-Step 'Purview: lendo role groups...'
+    Write-Step 'Purview: reading role groups...'
     $roleGroups = @(Get-RoleGroup -ResultSize Unlimited)
 
     $roleDesc = @{}
     if (Get-Command Get-ManagementRole -ErrorAction SilentlyContinue) {
         try { foreach ($r in (Get-ManagementRole)) { $roleDesc[$r.Name] = $r.Description } }
-        catch { Add-Issue $wl 'Descrição das roles' $_.Exception.Message }
+        catch { Add-Issue $wl 'Role descriptions' $_.Exception.Message }
     }
 
     $i = 0
@@ -385,7 +487,7 @@ function Get-PurviewData {
         $rgName = $(if ($rg.DisplayName) { $rg.DisplayName } else { $rg.Name })
         Write-Progress -Activity 'Purview role groups' -Status $rgName -PercentComplete (($i / $roleGroups.Count) * 100)
 
-        # O Identity (DN) pode ser ambíguo ("matches multiple entries"); usa GUID primeiro.
+        # Try the GUID first: the distinguished name can match multiple entries.
         $members = @()
         $lastErr = $null
         $ids = @([string]$rg.Guid, [string]$rg.ExchangeObjectId, [string]$rg.Name, [string]$rg.Identity) | Where-Object { $_ } | Select-Object -Unique
@@ -393,15 +495,15 @@ function Get-PurviewData {
             try { $members = @(Get-RoleGroupMember -Identity $id -ResultSize Unlimited -ErrorAction Stop); $lastErr = $null; break }
             catch { $lastErr = $_.Exception.Message }
         }
-        if ($lastErr) { Add-Issue $wl 'Membros' "$rgName : $lastErr" }
+        if ($lastErr) { Add-Issue $wl 'Members' "${rgName}: $lastErr" }
 
         if (-not $IncludeEmptyRoles -and $members.Count -eq 0) { continue }
 
         $roles = @($rg.Roles | ForEach-Object { Get-LeafName ([string]$_) } | Sort-Object -Unique)
         foreach ($r in $roles) { Add-RoleRow $wl $rgName $rg.Description $r $roleDesc[$r] '' @() }
-        if ($roles.Count -eq 0) { Add-RoleRow $wl $rgName $rg.Description '(sem roles)' '' '' @() }
+        if ($roles.Count -eq 0) { Add-RoleRow $wl $rgName $rg.Description '(no roles)' '' '' @() }
 
-        $base = @{ Workload = $wl; RoleGroup = $rgName; Roles = ($roles -join '; '); AssignmentType = 'Membro do role group'; AssignmentName = ''; Scope = 'Organização' }
+        $base = @{ Workload = $wl; RoleGroup = $rgName; Roles = ($roles -join '; '); AssignmentType = 'Role group member'; AssignmentName = ''; Scope = 'Organization' }
         foreach ($m in $members) {
             $objId = [string]$m.ExternalDirectoryObjectId
             $type = [string]$m.RecipientTypeDetails
@@ -417,11 +519,11 @@ function Get-PurviewData {
         }
     }
     Write-Progress -Activity 'Purview role groups' -Completed
-    Write-Step "Purview: $($roleGroups.Count) role groups lidos."
+    Write-Step "Purview: read $($roleGroups.Count) role groups."
 }
 #endregion
 
-#region ---------- Relatórios ----------
+#region ---------- Reports ----------
 function Get-UserSummary {
     $MemberRows | Where-Object { $_.MemberType -ne 'Group' } |
     Group-Object { if ($_.MemberId) { $_.MemberId } else { "$($_.MemberUPN)|$($_.MemberDisplayName)" } } | ForEach-Object {
@@ -432,7 +534,7 @@ function Get-UserSummary {
             ($grp | Where-Object Workload -eq $wl | ForEach-Object {
                 $s = $_.RoleGroup
                 if ($_.ViaGroup) { $s += " (via $($_.ViaGroup))" }
-                if ($_.AssignmentType -like 'Eleg*') { $s += ' [Elegível]' }
+                if ($_.AssignmentType -eq 'Eligible (PIM)') { $s += ' [Eligible]' }
                 $s
             } | Sort-Object -Unique) -join '; '
         }
@@ -455,11 +557,11 @@ function Get-Summary {
                 Workload             = $wl
                 RoleGroups           = @($RoleRows | Where-Object Workload -eq $wl | Select-Object -ExpandProperty RoleGroup -Unique).Count
                 Roles                = @($RoleRows | Where-Object Workload -eq $wl | Select-Object -ExpandProperty Role -Unique).Count
-                Atribuicoes          = $m.Count
-                UsuariosUnicos       = @($m | Where-Object MemberType -notin @('Group', 'ServicePrincipal') | ForEach-Object { if ($_.MemberId) { $_.MemberId } else { $_.MemberUPN } } | Select-Object -Unique).Count
-                GruposAtribuidos     = @($m | Where-Object MemberType -eq 'Group' | Select-Object -ExpandProperty MemberDisplayName -Unique).Count
+                Assignments          = $m.Count
+                UniqueUsers          = @($m | Where-Object MemberType -notin @('Group', 'ServicePrincipal') | ForEach-Object { if ($_.MemberId) { $_.MemberId } else { $_.MemberUPN } } | Select-Object -Unique).Count
+                AssignedGroups       = @($m | Where-Object MemberType -eq 'Group' | Select-Object -ExpandProperty MemberDisplayName -Unique).Count
                 ServicePrincipals    = @($m | Where-Object MemberType -eq 'ServicePrincipal' | Select-Object -ExpandProperty MemberId -Unique).Count
-                AtribuicoesElegiveis = @($m | Where-Object AssignmentType -like 'Eleg*').Count
+                EligibleAssignments  = @($m | Where-Object AssignmentType -eq 'Eligible (PIM)').Count
             })
     }
 }
@@ -471,7 +573,7 @@ function Export-HtmlReport([string]$Path, $Summary, $UserSummary) {
     if ($script:GraphReady) { $tenant = (Get-MgContext).TenantId }
 
     [void]$sb.Append(@"
-<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>Relatório de Permissões - Entra / Defender / Purview</title>
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Administrative Permissions Report - Entra / Defender / Purview</title>
 <style>
 body{font-family:Segoe UI,Arial,sans-serif;margin:0;background:#f5f6f7;color:#23272b}
 header{background:#252b31;color:#fff;padding:18px 28px}header h1{margin:0;font-size:22px}header p{margin:4px 0 0;font-size:13px;color:#cbd2d8}
@@ -494,19 +596,19 @@ th{background:#eceff1;color:#23272b}tr:nth-child(even) td{background:#f7f8f9}
 .perm{font-family:Consolas,monospace;font-size:11.5px;color:#333;max-height:220px;overflow:auto;white-space:pre-line}
 .warn{background:#fff4ce;border-left:4px solid #8a5300;padding:8px 12px;margin:6px 0;font-size:13px}
 </style></head><body>
-<header><h1>Relatório de Permissões Administrativas &mdash; Entra ID, Defender XDR e Purview</h1>
-<p>Gerado em $(Get-Date -Format 'dd/MM/yyyy HH:mm') | Tenant: $(& $e $tenant) | Workloads: $(& $e ($Workloads -join ', '))</p></header><main>
+<header><h1>Administrative Permissions Report &mdash; Entra ID, Defender XDR, and Purview</h1>
+<p>Generated $(Get-Date -Format 'yyyy-MM-dd HH:mm') | Tenant: $(& $e $tenant) | Workloads: $(& $e ($Workloads -join ', '))</p></header><main>
 <div class="cards">
 "@)
     foreach ($s in $Summary) {
-        [void]$sb.Append("<div class='card'><h3>$(& $e $s.Workload)</h3><div>Role groups / roles: <b>$($s.RoleGroups)</b><br>Atribuições: <b>$($s.Atribuicoes)</b><br>Usuários únicos: <b>$($s.UsuariosUnicos)</b><br>Grupos atribuídos: <b>$($s.GruposAtribuidos)</b><br>Service principals: <b>$($s.ServicePrincipals)</b><br>Elegíveis (PIM): <b>$($s.AtribuicoesElegiveis)</b></div></div>")
+        [void]$sb.Append("<div class='card'><h3>$(& $e $s.Workload)</h3><div>Role groups / roles: <b>$($s.RoleGroups)</b><br>Assignments: <b>$($s.Assignments)</b><br>Unique users: <b>$($s.UniqueUsers)</b><br>Assigned groups: <b>$($s.AssignedGroups)</b><br>Service principals: <b>$($s.ServicePrincipals)</b><br>Eligible (PIM): <b>$($s.EligibleAssignments)</b></div></div>")
     }
-    [void]$sb.Append("</div><input id='q' placeholder='Buscar role group, role, usuário, UPN...' oninput='filt()'><div class='tabs'>")
-    $tabs = @($Workloads) + @('PorUsuario')
-    if ($Issues.Count) { $tabs += 'Avisos' }
+    [void]$sb.Append("</div><input id='q' placeholder='Search role group, role, user, or UPN...' oninput='filt()'><div class='tabs'>")
+    $tabs = @($Workloads) + @('ByUser', 'PIM')
+    if ($Issues.Count) { $tabs += 'Warnings' }
     $first = $true
     foreach ($t in $tabs) {
-        $label = switch ($t) { 'PorUsuario' { 'Por usuário' } 'Avisos' { "Avisos ($($Issues.Count))" } default { $t } }
+        $label = switch ($t) { 'ByUser' { 'By user' } 'Warnings' { "Warnings ($($Issues.Count))" } default { $t } }
         [void]$sb.Append("<button class='$(if($first){'active'})' onclick=""tab('$t',this)"">$label</button>")
         $first = $false
     }
@@ -516,46 +618,61 @@ th{background:#eceff1;color:#23272b}tr:nth-child(even) td{background:#f7f8f9}
     foreach ($wl in $Workloads) {
         [void]$sb.Append("<div class='panel$(if($first){' active'})' id='p-$wl'>")
         $first = $false
-        if ($wl -eq 'Purview') { [void]$sb.Append("<div class='warn'>Os role groups do Security &amp; Compliance também representam os <i>Email &amp; collaboration roles</i> do portal do Microsoft Defender.</div>") }
+        if ($wl -eq 'Purview') { [void]$sb.Append("<div class='warn'>Security &amp; Compliance role groups also appear as <i>Email &amp; collaboration roles</i> in the Microsoft Defender portal.</div>") }
         $groups = @($RoleRows | Where-Object Workload -eq $wl | Group-Object RoleGroup | Sort-Object Name)
-        if (-not $groups.Count) { [void]$sb.Append("<p>Nenhum dado coletado.</p>") }
+        if (-not $groups.Count) { [void]$sb.Append("<p>No data collected.</p>") }
         foreach ($g in $groups) {
             $mem = @($MemberRows | Where-Object { $_.Workload -eq $wl -and $_.RoleGroup -eq $g.Name })
             $direct = @($mem | Where-Object { -not $_.ViaGroup }).Count
-            [void]$sb.Append("<details class='rg'><summary>$(& $e $g.Name)<span class='meta'>$(@($g.Group).Count) role(s) &middot; $direct membro(s) direto(s) &middot; $($mem.Count - $direct) via grupo</span></summary><div class='body'>")
+            [void]$sb.Append("<details class='rg'><summary>$(& $e $g.Name)<span class='meta'>$(@($g.Group).Count) role(s) &middot; $direct direct member(s) &middot; $($mem.Count - $direct) via group</span></summary><div class='body'>")
             $desc = $g.Group[0].RoleGroupDescription
             if ($desc) { [void]$sb.Append("<div class='desc'>$(& $e $desc)</div>") }
-            [void]$sb.Append('<b>Roles</b><table><tr><th>Role</th><th>Descrição</th><th>Built-in</th><th>Permissões</th></tr>')
+            [void]$sb.Append('<b>Roles</b><table><tr><th>Role</th><th>Description</th><th>Built-in</th><th>Permissions</th></tr>')
             foreach ($r in $g.Group) {
                 $perm = ''
-                if ($r.PermissionCount) { $perm = "<details><summary class='meta'>$($r.PermissionCount) ação(ões)</summary><div class='perm'>$(& $e ($r.Permissions -replace '; ', "`n"))</div></details>" }
+                if ($r.PermissionCount) { $perm = "<details><summary class='meta'>$($r.PermissionCount) action(s)</summary><div class='perm'>$(& $e ($r.Permissions -replace '; ', "`n"))</div></details>" }
                 [void]$sb.Append("<tr><td>$(& $e $r.Role)</td><td>$(& $e $r.RoleDescription)</td><td>$(& $e $r.IsBuiltIn)</td><td>$perm</td></tr>")
             }
-            [void]$sb.Append('</table><b>Membros</b>')
+            [void]$sb.Append('</table><b>Members</b>')
             if ($mem.Count) {
-                [void]$sb.Append('<table><tr><th>Nome</th><th>UPN / Identificador</th><th>Tipo</th><th>Via grupo</th><th>Atribuição</th><th>Nome da atribuição</th><th>Escopo</th></tr>')
+                [void]$sb.Append('<table><tr><th>Name</th><th>UPN / Identifier</th><th>Type</th><th>Via group</th><th>Assignment</th><th>Assignment name</th><th>Scope</th></tr>')
                 foreach ($m in ($mem | Sort-Object ViaGroup, MemberDisplayName)) {
                     $cls = ''
-                    if ($m.AssignmentType -like 'Eleg*') { $cls = ' el' } elseif ($m.AssignmentType -like '*PIM ativado*') { $cls = ' pim' }
+                    if ($m.AssignmentType -eq 'Eligible (PIM)') { $cls = ' el' } elseif ($m.AssignmentType -eq 'Active (PIM activated)') { $cls = ' pim' }
                     [void]$sb.Append("<tr><td>$(& $e $m.MemberDisplayName)</td><td>$(& $e $m.MemberUPN)</td><td>$(& $e $m.MemberType)</td><td>$(& $e $m.ViaGroup)</td><td><span class='tag$cls'>$(& $e $m.AssignmentType)</span></td><td>$(& $e $m.AssignmentName)</td><td>$(& $e $m.Scope)</td></tr>")
                 }
                 [void]$sb.Append('</table>')
             }
-            else { [void]$sb.Append('<p class="desc">Sem membros.</p>') }
+            else { [void]$sb.Append('<p class="desc">No members.</p>') }
             [void]$sb.Append('</div></details>')
         }
         [void]$sb.Append('</div>')
     }
 
-    [void]$sb.Append("<div class='panel' id='p-PorUsuario'><table class='flt'><tr><th>Nome</th><th>UPN</th><th>Tipo</th><th>Total</th><th>Entra</th><th>Defender</th><th>Purview</th></tr>")
+    [void]$sb.Append("<div class='panel' id='p-ByUser'><table class='flt'><tr><th>Name</th><th>UPN</th><th>Type</th><th>Total</th><th>Entra</th><th>Defender</th><th>Purview</th></tr>")
     foreach ($u in $UserSummary) {
         [void]$sb.Append("<tr><td>$(& $e $u.MemberDisplayName)</td><td>$(& $e $u.MemberUPN)</td><td>$(& $e $u.MemberType)</td><td>$($u.TotalAssignments)</td><td>$(& $e $u.Entra)</td><td>$(& $e $u.Defender)</td><td>$(& $e $u.Purview)</td></tr>")
     }
     [void]$sb.Append('</table></div>')
 
+    [void]$sb.Append("<div class='panel' id='p-PIM'><p>Current instances from the sources queried. Eligibility is not active access, and group ownership is not membership. No observed instances does not mean PIM is not configured.</p>")
+    if ($PimRows.Count) {
+        $fields = $PimRows[0].PSObject.Properties.Name
+        [void]$sb.Append("<table class='flt'><tr>")
+        foreach ($field in $fields) { [void]$sb.Append("<th>$(& $e $field)</th>") }
+        [void]$sb.Append('</tr>')
+        foreach ($row in $PimRows) {
+            [void]$sb.Append('<tr>')
+            foreach ($field in $fields) { [void]$sb.Append("<td>$(& $e $row.$field)</td>") }
+            [void]$sb.Append('</tr>')
+        }
+        [void]$sb.Append('</table>')
+    } else { [void]$sb.Append('<p>No PIM rows collected. Check the warnings for any collection failures.</p>') }
+    [void]$sb.Append('</div>')
+
     if ($Issues.Count) {
-        [void]$sb.Append("<div class='panel' id='p-Avisos'><table><tr><th>Workload</th><th>Etapa</th><th>Mensagem</th></tr>")
-        foreach ($i in $Issues) { [void]$sb.Append("<tr><td>$(& $e $i.Workload)</td><td>$(& $e $i.Etapa)</td><td>$(& $e $i.Mensagem)</td></tr>") }
+        [void]$sb.Append("<div class='panel' id='p-Warnings'><table><tr><th>Workload</th><th>Step</th><th>Message</th></tr>")
+        foreach ($i in $Issues) { [void]$sb.Append("<tr><td>$(& $e $i.Workload)</td><td>$(& $e $i.Step)</td><td>$(& $e $i.Message)</td></tr>") }
         [void]$sb.Append('</table></div>')
     }
 
@@ -572,18 +689,19 @@ document.querySelectorAll('table.flt tr').forEach((r,i)=>{if(i>0)r.style.display
 
 function Export-ExcelReport([string]$Path, $Summary, $UserSummary) {
     $sheets = [ordered]@{
-        Resumo           = [object[]]$Summary
+        Summary          = [object[]]$Summary
         RoleGroups_Roles = [object[]]$RoleRows
-        Membros          = [object[]]$MemberRows
-        PorUsuario       = [object[]]$UserSummary
-        Avisos           = [object[]]$Issues
+        Members          = [object[]]$MemberRows
+        ByUser           = [object[]]$UserSummary
+        PIM              = [object[]]$PimRows
+        Warnings         = [object[]]$Issues
     }
     if (Get-Module -ListAvailable ImportExcel) {
         Import-Module ImportExcel
         if (Test-Path $Path) { Remove-Item $Path -Force }
         foreach ($name in $sheets.Keys) {
             $data = $sheets[$name]
-            if (-not $data.Count) { $data = @([pscustomobject]@{ Info = 'Sem dados' }) }
+            if (-not $data.Count) { $data = @([pscustomobject]@{ Info = 'No data' }) }
             $pkg = $data | Export-Excel -Path $Path -WorksheetName $name -TableName "t_$name" -TableStyle Light1 -AutoSize -FreezeTopRow -BoldTopRow -MaxAutoSizeRows 500 -PassThru
             $ws = $pkg.Workbook.Worksheets[$name]
             $hdr = $ws.Cells[1, 1, 1, $ws.Dimension.End.Column].Style
@@ -595,46 +713,48 @@ function Export-ExcelReport([string]$Path, $Summary, $UserSummary) {
         }
         return $Path
     }
-    Add-Issue 'Relatório' 'Excel' 'Módulo ImportExcel não encontrado; gerando CSVs. Instale com: Install-Module ImportExcel -Scope CurrentUser'
+    Add-Issue 'Report' 'Excel' 'ImportExcel module not found. Exporting CSVs. To enable Excel output, run: Install-Module ImportExcel -Scope CurrentUser'
     $base = [System.IO.Path]::ChangeExtension($Path, $null).TrimEnd('.')
     foreach ($name in $sheets.Keys) { $sheets[$name] | Export-Csv "$base`_$name.csv" -NoTypeInformation -Encoding UTF8 -Delimiter ';' }
     return "$base`_*.csv"
 }
 #endregion
 
-#region ---------- Execução ----------
+#region ---------- Execution ----------
 if (-not (Test-Path $OutputPath)) { New-Item -ItemType Directory -Path $OutputPath | Out-Null }
 $stamp = Get-Date -Format 'yyyyMMdd_HHmm'
 $htmlPath = Join-Path $OutputPath "RolePermissionsReport_$stamp.html"
 $xlsxPath = Join-Path $OutputPath "RolePermissionsReport_$stamp.xlsx"
 
-# Purview conecta ANTES do Graph: no PowerShell 5.1 o módulo que carrega primeiro fixa a versão da MSAL;
-# se o Graph carregar antes, o Connect-IPPSSession falha com "Method not found ... WithBroker".
+# Connect to Purview before Graph: on PowerShell 5.1 the first module fixes the MSAL version.
+# If Graph loads first, Connect-IPPSSession can fail with "Method not found ... WithBroker".
 $purviewConnected = $false
 if ($Workloads -contains 'Purview') {
     try { Connect-Purview; $purviewConnected = $true }
-    catch { Add-Issue 'Purview' 'Conexão' $_.Exception.Message }
+    catch { Add-Issue 'Purview' 'Connection' $_.Exception.Message }
 }
 
-# Graph é usado por Entra/Defender e para expandir grupos atribuídos no Purview
+# Graph is also used to look up groups assigned in Purview.
 try { Connect-Graph }
 catch {
-    Add-Issue 'Graph' 'Conexão' $_.Exception.Message
+    Add-Issue 'Graph' 'Connection' $_.Exception.Message
     if ($Workloads -contains 'Entra' -or $Workloads -contains 'Defender') { throw }
 }
 
-if ($Workloads -contains 'Entra') { try { Get-EntraData } catch { Add-Issue 'Entra' 'Coleta' $_.Exception.Message } }
-if ($Workloads -contains 'Defender') { try { Get-DefenderData } catch { Add-Issue 'Defender' 'Coleta' $_.Exception.Message } }
+if ($Workloads -contains 'Entra') { try { Get-EntraData } catch { Add-Issue 'Entra' 'Collection' $_.Exception.Message } }
+if ($Workloads -contains 'Defender') { try { Get-DefenderData } catch { Add-Issue 'Defender' 'Collection' $_.Exception.Message } }
 if ($purviewConnected) {
     try { Get-PurviewData }
-    catch { Add-Issue 'Purview' 'Coleta' $_.Exception.Message }
+    catch { Add-Issue 'Purview' 'Collection' $_.Exception.Message }
 }
+Get-GroupPimData
 
 $RoleRows = $script:RoleRows
 $MemberRows = $script:MemberRows
 $Issues = $script:Issues
+$PimRows = @($script:PimRows | Sort-Object Workload, RoleGroup, Group, AccessPath, Status, Principal)
 
-Write-Step 'Gerando relatórios...'
+Write-Step 'Generating reports...'
 $summary = @(Get-Summary)
 $userSummary = @(Get-UserSummary)
 Export-HtmlReport -Path $htmlPath -Summary $summary -UserSummary $userSummary
@@ -643,5 +763,5 @@ $excelOut = Export-ExcelReport -Path $xlsxPath -Summary $summary -UserSummary $u
 $summary | Format-Table -AutoSize
 Write-Host "HTML : $htmlPath" -ForegroundColor Green
 Write-Host "Excel: $excelOut" -ForegroundColor Green
-if ($Issues.Count) { Write-Host "$($Issues.Count) aviso(s) registrados - veja a aba 'Avisos'." -ForegroundColor Yellow }
+if ($Issues.Count) { Write-Host "$($Issues.Count) warning(s) recorded. See the Warnings tab." -ForegroundColor Yellow }
 #endregion

@@ -1,131 +1,139 @@
-# Assessment de roles do Microsoft 365
+# Microsoft 365 administrative role assessment
 
-Inventário de atribuições administrativas do **Microsoft Entra ID**, **Microsoft Defender XDR** e **Microsoft Purview**. O [script PowerShell](./Get-M365RolePermissionsReport.ps1) reúne roles, grupos, membros e escopos disponíveis nas fontes consultadas e gera um relatório navegável para revisão de acessos.
+The [PowerShell script](./Get-M365RolePermissionsReport.ps1) inventories administrative access in **Microsoft Entra ID**, **Microsoft Defender XDR**, and **Microsoft Purview**. It brings available roles, role groups, assignments, members, and scopes into a searchable report for access reviews.
 
-Use o inventário para responder:
+Use the inventory to answer:
 
-- Quais roles e role groups foram encontrados, inclusive os que não têm atribuições?
-- Quem recebeu acesso diretamente e quem aparece por associação a um grupo?
-- Quais roles são nativas ou customizadas quando a fonte informa essa distinção? Quais funções estão associadas a cada role group do Purview?
-- Onde há bons candidatos a remover acessos redundantes, reduzir escopo ou substituir acesso permanente por ativação just-in-time (JIT)?
+- Which roles and role groups exist, including those without assignments?
+- Who was assigned access directly, and who appears through group membership?
+- Which roles are built-in or custom, when the source reports that distinction? Which roles make up each Purview role group?
+- Where can we remove redundant access, narrow scope, or replace standing access with just-in-time (JIT) activation?
 
-> **Limite importante:** este é um inventário das fontes consultadas, não um cálculo de permissões efetivas. O script lê dados do tenant e gera arquivos locais; não altera roles, membros ou políticas e não configura o Privileged Identity Management (PIM).
+> **Scope:** This is a read-only inventory of the sources queried, not a calculation of effective permissions. It does not modify roles, membership, policies, or Privileged Identity Management (PIM) settings.
 
-## O que é coletado
+## What the script collects
 
-| Workload | Fonte | Dados coletados |
+| Workload | Source | Data collected |
 |---|---|---|
-| Microsoft Entra ID | Microsoft Graph `v1.0`, RBAC de diretório | Definições nativas e customizadas, ações permitidas, atribuições ativas, elegibilidades PIM visíveis e escopo de diretório. O script tenta identificar sessões ativadas via PIM e mostrar o término da ativação. |
-| Microsoft Defender XDR | Microsoft Graph `beta`, `/roleManagement/defender` | Definições e ações do Unified RBAC, atribuições, membros e IDs de escopos retornados. A API beta pode mudar. |
-| Microsoft Purview | Security & Compliance PowerShell | Role groups, roles que compõem cada grupo, descrições disponíveis e membros diretos. O script não identifica de forma confiável quais role groups são customizados nem enumera as ações individuais de cada role. |
+| Microsoft Entra ID | Microsoft Graph `v1.0`, directory RBAC | Built-in and custom definitions, allowed actions, active assignments, visible PIM eligibility, and assignment scope. Where the source provides a matching PIM instance, the report shows activation status and timing. |
+| Microsoft Defender XDR | Microsoft Graph `beta`, `/roleManagement/defender` | Unified RBAC role definitions and actions, assignments, principals, and returned scope IDs. The beta API is subject to change. |
+| Microsoft Purview | Security & Compliance PowerShell | Role groups, roles in each group, available descriptions, and direct members. The script does not reliably distinguish custom role groups from built-in role groups or enumerate the individual actions of each role. |
 
-Quando o membro atribuído é um grupo com ID resolvível no Entra, o script mantém a linha do grupo e tenta acrescentar os membros transitivos via Graph. As linhas derivadas indicam o grupo de origem em `ViaGroup`, não a cadeia completa de aninhamento. **Role group** é o agrupador de funções no Purview; **grupo em `ViaGroup`** é o caminho de acesso do membro. São informações diferentes.
+When an assigned group has a resolvable Entra object ID, the script retains the direct group row and attempts to add transitive members through Graph. `ViaGroup` identifies the assigned group, not every step in the nesting chain. A Purview **role group** bundles roles; a value in **`ViaGroup`** describes how a principal appears in the inventory.
 
-## Pré-requisitos
+## Prerequisites
 
-- PowerShell com acesso aos serviços Microsoft 365 e uma identidade autorizada a ler as fontes escolhidas.
-- `Microsoft.Graph.Authentication` para Entra, Defender e expansão de grupos.
-- `ExchangeOnlineManagement` para conectar ao Security & Compliance PowerShell quando Purview estiver selecionado.
-- `ImportExcel` para exportar XLSX. É opcional: sem ele, o script gera CSVs.
-
-Instalação no escopo do usuário:
+- PowerShell with access to Microsoft 365 and an identity authorized to read the selected sources.
+- `Microsoft.Graph.Authentication` for Entra, Defender, and group lookups.
+- `ExchangeOnlineManagement` to connect to Security & Compliance PowerShell when Purview is selected.
+- `ImportExcel` for XLSX export. It is optional; the script exports CSV files without it.
 
 ```powershell
 Install-Module Microsoft.Graph.Authentication -Scope CurrentUser
 Install-Module ExchangeOnlineManagement -Scope CurrentUser
-Install-Module ImportExcel -Scope CurrentUser # Opcional
+Install-Module ImportExcel -Scope CurrentUser # Optional
 ```
 
-No modo interativo, o script solicita os escopos Graph `RoleManagement.Read.Directory`, `RoleEligibilitySchedule.Read.Directory`, `RoleAssignmentSchedule.Read.Directory`, `RoleManagement.Read.Defender` e `Directory.Read.All`. A lista solicitada é a mesma mesmo que você selecione um subconjunto de workloads. Revise e aprove o consentimento conforme o processo da sua organização. O consentimento Graph não concede, por si só, acesso aos cmdlets do Purview: valide que a conta pode ler os role groups e seus membros. Verifique também o licenciamento e a autorização aplicáveis para leitura de dados PIM.
+In interactive mode, the script requests `RoleManagement.Read.Directory`, `RoleEligibilitySchedule.Read.Directory`, `RoleAssignmentSchedule.Read.Directory`, `RoleManagement.Read.Defender`, and `Directory.Read.All`. It requests this base set even when only some workloads are selected. Review and approve consent through your organization's process. Graph consent does not grant access to Purview cmdlets; verify that the account can read Security & Compliance role groups and their members.
 
-## Executar o assessment
+For **PIM for Groups**, the script also requests `PrivilegedEligibilitySchedule.Read.AzureADGroup` and `PrivilegedAssignmentSchedule.Read.AzureADGroup`. With app-only authentication, grant these application permissions to the collection identity or use `-SkipGroupPim`. Verify PIM licensing and read access separately.
 
-No diretório que contém o script, substitua os valores de exemplo pelos do seu tenant:
+## Run the assessment
+
+Open PowerShell in the script directory and replace the example values with those for your tenant:
 
 ```powershell
 .\Get-M365RolePermissionsReport.ps1 `
   -Workloads Entra,Defender,Purview `
-  -TenantId '<GUID-do-tenant>' `
+  -TenantId '<tenant-guid>' `
   -UserPrincipalName 'auditor@contoso.onmicrosoft.com' `
   -IncludeEmptyRoles `
   -OutputPath 'C:\Reports\M365Roles'
 ```
 
-**Antes de interpretar os resultados:** confira se a conta usada no Purview pertence ao mesmo tenant do Graph. `-TenantId` valida o contexto Graph solicitado; o script não valida a correspondência entre as duas sessões. `-UserPrincipalName` direciona o login interativo do Purview, não o do Graph.
+**Before interpreting the results:** confirm that the Purview account is connected to the same tenant as Graph. `-TenantId` validates the requested Graph context; the script does not match the two sessions against each other. `-UserPrincipalName` applies to interactive Purview sign-in only.
 
-| Parâmetro | Quando usar |
+| Parameter | When to use it |
 |---|---|
-| `-Workloads` | Executar todos os workloads (padrão) ou selecionar um subconjunto, como `Entra,Purview`. |
-| `-IncludeEmptyRoles` | Incluir as definições ou role groups sem membros ou atribuições coletadas. Use para inventário de catálogo e revisão de roles sem uso. Sem o parâmetro, o foco são itens com atribuições ou membros coletados. |
-| `-SkipGroupExpansion` | Inventariar atribuições diretas a usuários e grupos sem enumerar membros transitivos. Não use para responder quem recebe acesso via grupo. |
-| `-OutputPath` | Escolher a pasta local dos relatórios. Por padrão, é o diretório de trabalho atual. |
-| `-TenantId`, `-UseDeviceCode` | Fixar o tenant Graph e, com ambos informados, autenticar o Graph por código de dispositivo. Isso não altera a autenticação do Purview. |
+| `-Workloads` | Run all workloads (the default) or select a subset such as `Entra,Purview`. |
+| `-IncludeEmptyRoles` | Include role definitions and role groups even when no assignments or members were collected. |
+| `-SkipGroupExpansion` | Inventory direct assignments without enumerating transitive group members. Do not use this option to determine which identities appear through groups. |
+| `-SkipGroupPim` | Omit PIM for Groups queries and additional delegated scopes. This does not disable PIM collection for Entra roles and is independent of `-SkipGroupExpansion`. |
+| `-OutputPath` | Set the local output directory. The default is the current working directory. |
+| `-TenantId`, `-UseDeviceCode` | When provided together, sign in to Graph using a device code for the specified tenant. This does not change Purview authentication. |
 
-O script também aceita autenticação por aplicativo com `-TenantId`, `-ClientId` e `-CertificateThumbprint`. Para Purview nesse modo, informe ainda `-Organization` com o domínio `onmicrosoft.com` do tenant. Configure previamente o certificado, as permissões de aplicativo e a autorização de cada serviço: os escopos delegados do modo interativo não se aplicam a esse modo. Use uma identidade de coleta dedicada e valide os cmdlets de leitura no seu ambiente antes de automatizar.
+The script also supports certificate-based app-only authentication with `-TenantId`, `-ClientId`, and `-CertificateThumbprint`. For Purview, also specify `-Organization` with the tenant's `onmicrosoft.com` domain. Configure the certificate, application permissions, and service authorization first; delegated scopes do not apply in this mode. Use a dedicated collection identity and verify that the required read cmdlets work in your environment before automating collection.
 
-## Ler os relatórios
+## Read the reports
 
-Cada execução gera `RolePermissionsReport_<data>.html` e, quando `ImportExcel` está disponível, `RolePermissionsReport_<data>.xlsx`. Sem o módulo, o script gera CSVs separados por `;`. A data no nome tem precisão de minuto; use pastas distintas para preservar execuções feitas no mesmo minuto.
+Each run generates `RolePermissionsReport_<timestamp>.html` and, with `ImportExcel`, `RolePermissionsReport_<timestamp>.xlsx`. Without `ImportExcel`, it exports semicolon-delimited CSV files. The timestamp is precise to the minute, so use separate directories if you need to preserve multiple runs made in the same minute.
 
-| Aba no XLSX / sufixo no CSV | Como usar |
+| XLSX worksheet / CSV suffix | How to use it |
 |---|---|
-| `Resumo` | Triagem por workload. Os totais de atribuições e elegibilidades contam **linhas**, inclusive expansão de grupos. Não use esses totais como contagem de concessões originais. A métrica “Usuários únicos” também pode incluir outros tipos de identidade. |
-| `RoleGroups_Roles` | Revisar o catálogo coletado, as descrições, o indicador `IsBuiltIn` quando disponível e as ações retornadas. Campos vazios no Purview não significam ausência de permissão. |
-| `Membros` | Principal fonte para saneamento. Cruze workload, role ou role group, identidade, tipo de atribuição, escopo e `ViaGroup`. |
-| `PorUsuario` | Localizar concentração de acessos entre workloads. É uma visão condensada, pode incluir identidades não humanas e não substitui o detalhe de `Membros`. |
-| `Avisos` | Identificar falhas, permissões insuficientes ou itens não coletados antes de comunicar resultados. A ausência de avisos não amplia a cobertura do script. |
+| `Summary` | Triage by workload. Assignment and eligibility totals count **rows**, including expanded group members, not original grants. The `UniqueUsers` metric can include other identity types. |
+| `RoleGroups_Roles` | Review the collected definitions, descriptions, `IsBuiltIn` flags when available, and returned actions. Blank fields in Purview do not mean there are no permissions. |
+| `Members` | Review the workload, role or role group, principal, assignment type, scope, and `ViaGroup` before changing access. |
+| `ByUser` | Find identities with access across workloads. This view may include nonhuman identities and does not replace the details in `Members`. |
+| `PIM` | Distinguish PIM for Entra roles from PIM for Groups. Review active assignments, eligibility, timing when returned, and collection status. |
+| `Warnings` | Check for failures, insufficient permissions, and missing data before reporting findings. An empty warnings worksheet does not establish full coverage. |
 
-No HTML, use a busca para localizar roles, nomes ou UPNs e abra o item para ver os membros e escopos. Para uma análise de acesso, mantenha separados estes três casos:
+The English release renames worksheets, CSV suffixes, and some column headers. Update any downstream imports or filters that reference the previous Portuguese labels.
 
-1. **Concessão direta:** a identidade é alvo da atribuição e `ViaGroup` está vazio. A identidade-alvo pode ser um usuário, uma aplicação ou o próprio grupo.
-2. **Acesso via grupo:** `ViaGroup` identifica o grupo atribuído do qual a identidade foi expandida. Se a mesma identidade também tem concessão direta, registre os dois caminhos antes de propor qualquer remoção.
-3. **Elegibilidade PIM:** indica possibilidade de ativação, não acesso ativo. Se a atribuição ao grupo é elegível, as linhas expandidas não são concessões PIM individuais. Para saber quem pode ativar a associação ao grupo, consulte o PIM for Groups separadamente.
+In HTML, search for roles, names, or UPNs, then open a match to see members and scopes. Keep these cases separate:
 
-### O que precisa ser validado fora do relatório
+1. **Direct assignment:** the principal is the target of the assignment and `ViaGroup` is empty. The principal can be a user, an application, or a group.
+2. **Access through a group:** `ViaGroup` identifies the directly assigned group from which the row was expanded. Record both paths when the same principal also has a direct assignment.
+3. **PIM eligibility:** the principal can activate access; it does not mean access is currently active. Expanded rows from an eligible group assignment are not individual PIM grants. Use the `PIM` tab to distinguish activation of the role from activation of group membership.
 
-- **Entra:** uma linha marcada como “Ativo (permanente)” não prova que o acesso não expira. O script usa esse rótulo se não correlacionar a atribuição com uma ativação PIM, inclusive quando a leitura de ativações falha. Confira atribuições ativas temporárias e suas datas no PIM. A expansão mostra os membros retornados naquele momento, não todos os elegíveis a entrar no grupo.
-- **Defender:** confirme quais workloads aplicam Unified RBAC e complemente a análise com os acessos concedidos por roles do Entra ou por outros modelos aplicáveis. `Todos` é o rótulo usado quando o script não recebe IDs de escopo, não uma confirmação de escopo irrestrito.
-- **Purview:** confirme no portal a origem nativa/customizada do role group, o escopo por membro, as expirações e as funções que permitem as operações de interesse. O valor fixo `Organização` não prova acesso organizacional. Revise também roles concedidas no Entra que possam se sobrepor a escopos mais restritos no Purview.
-- **Grupos:** falhas de expansão ou objetos não resolvidos não equivalem a grupos vazios. Confirme a associação e o tipo de grupo nas fontes originais quando quiser remover acessos ou migrar aquele grupo para PIM.
+### Interpret the PIM tab
 
-## Do inventário ao saneamento
+- **PIM for Entra roles:** active assignments are linked to PIM instances using the original assignment ID when available. Eligible assignments appear separately with their scope.
+- **PIM for Groups:** the script queries groups identified as **directly assigned**. `RoleAssignmentType` shows how the group is assigned to the role. `GroupAccess` distinguishes `Member` from `Owner`; ownership does not confer membership. If a group is assigned to several roles, the observations appear for each link.
+- **Coverage:** `not verified` indicates a failed query or missing context; `not requested` indicates a skipped query. `No current instances observed` does not mean the group was never onboarded to PIM or has no PIM policies. The report does not inventory policies, history, or nested-group eligibility.
 
-1. **Registrar a linha de base.** Guarde a data da coleta, o tenant, os workloads validados e quais fontes ficaram parciais. Não transforme “não coletado” em “sem acesso”.
-2. **Revisar as concessões de maior impacto.** Comece por acesso administrativo amplo, capacidade de conceder privilégios, acesso a conteúdo sensível e roles customizadas sem responsável conhecido. Valide o acesso no portal com o responsável pelo serviço.
-3. **Separar concessões redundantes de permissões distintas.** Duas entradas com a mesma role podem ter escopos diferentes. Confirme a combinação de role, identidade, caminho, escopo e vigência antes de marcar um caminho como redundante.
-4. **Registrar uma decisão por concessão.** Use, por exemplo, `Manter`, `Remover`, `Reduzir escopo`, `Migrar para PIM de role`, `Avaliar PIM for Groups` ou `Exceção`. Registre a justificativa, o responsável e a evidência utilizada. Não trate falta de evidência como autorização para remover.
-5. **Testar em piloto e coletar novamente.** Compare a linha de base com a nova coleta e confira no portal se a mudança preservou somente o acesso aprovado.
+### Verify outside the report
 
-Campos sugeridos para a fila de trabalho:
+- **Entra:** `Active (no linked PIM instance)` and `Active (PIM not verified)` do not prove an assignment is permanent. Confirm its duration before removing or migrating it.
+- **Defender:** check which workloads enforce Unified RBAC and review access granted through Entra or other applicable models. `All` is a fallback label when the source does not return scope IDs, not proof of unrestricted access.
+- **Purview:** confirm whether a role group is built-in or custom, member-specific scopes and expirations, and the roles needed for the operations in question. The fixed `Organization` label is not proof of organization-wide access. Check whether an Entra grant overrides a narrower Purview assignment.
+- **Groups:** failed expansion or unresolved objects do not mean the group is empty. Check group type and membership at the source before removing access or migrating the group to PIM.
 
-| Campo | O que registrar |
+## Turn findings into an access review
+
+1. **Record the baseline.** Keep the collection date, tenant, verified workloads, and which sources were incomplete. Do not equate missing data with missing access.
+2. **Start with high-impact grants.** Prioritize broad administrative access, the ability to grant privileges, access to sensitive content, and custom roles without a known owner. Validate findings with the service owner.
+3. **Distinguish duplicate access from distinct grants.** The same role may appear with different scopes. Confirm the role, principal, path, scope, and duration before calling an assignment redundant.
+4. **Record a decision per grant.** Use decisions such as `Keep`, `Remove`, `Reduce scope`, `Migrate to role PIM`, `Evaluate PIM for Groups`, or `Exception`. Record the owner, rationale, and evidence. Missing evidence is not authorization to remove access.
+5. **Pilot the change and collect again.** Compare against the baseline and verify in the portal that the change preserved only the approved access.
+
+| Review field | What to record |
 |---|---|
-| Workload e função | Role ou role group, identificação estável quando disponível, origem nativa/customizada/não identificada e funções associadas. |
-| Identidade e caminho | Alvo da atribuição e, se diferente, quem recebe o acesso; direto ou via grupo, registrando caminhos paralelos. |
-| Escopo e vigência | Escopo confirmado e acesso ativo permanente, ativo temporário, elegível ou não verificado. |
-| Decisão e evidência | Ação proposta, justificativa, responsável, validação no portal e resultado do piloto. |
+| Workload and role | Role or role group, stable ID when available, built-in/custom/unknown classification, and associated roles. |
+| Principal and access path | Assignment target, who can exercise the access, and all direct or group-based paths. |
+| Scope and duration | Confirmed scope and whether access is permanently active, temporarily active, eligible, or unverified. |
+| Decision and evidence | Proposed action, rationale, owner, portal checks, and pilot outcome. |
 
-## Escolher o modelo de PIM
+## Choose a PIM model
 
-| Cenário | Modelo recomendado |
+| Scenario | Recommended approach |
 |---|---|
-| Atribuição de role do Entra compatível com PIM | Usar elegibilidade na própria role, com o menor escopo necessário. Quando a operação precisa ser gerida por equipe, avaliar atribuir a role como elegível a um grupo atribuível a roles com membros ativos. |
-| Role do Defender ou role group do Purview sem PIM nativo para aquela concessão | Avaliar **PIM for Groups** se o workload aceitar um grupo compatível para aquela atribuição. O grupo mantém a concessão e as pessoas tornam-se elegíveis à associação. Valide a compatibilidade exata, o tempo de propagação e a revogação no próprio serviço. |
-| Identidade não humana, conta de emergência ou grupo incompatível | Tratar como exceção, com responsável e controles específicos. Não migrar automaticamente para o fluxo de ativação de usuários. |
+| Entra role assignment supported by PIM | Use eligibility on the role at the narrowest necessary scope. For team-managed access, consider assigning the role as eligible to a role-assignable group with active members. |
+| Defender role or Purview role group without native PIM for that assignment | Consider **PIM for Groups** if the workload supports a compatible group. The group retains the grant and people become eligible for membership. Validate group compatibility, propagation, and revocation in the target service. |
+| Nonhuman identity, emergency access account, or incompatible group | Treat it as an exception with its own owner and controls. Do not automatically migrate it to the user activation flow. |
 
-Grupos dinâmicos ou sincronizados do ambiente local não são elegíveis para PIM for Groups. Não presuma que todo tipo de grupo aceito pelo Entra também serve para um role group específico. Para roles do **Entra** que concedem acesso à administração do Purview, Exchange ou SharePoint, consulte a recomendação da Microsoft para ativar a **role**, e não a associação ao grupo, quando usar esse desenho em equipe.
+Dynamic groups and groups synchronized from on-premises are not eligible for PIM for Groups. Do not assume every group type accepted by Entra is accepted by the target workload. For team-managed **Entra roles** that grant administrative access to Purview, Exchange, or SharePoint, review Microsoft's guidance on activating the **role** rather than group membership.
 
-**Roteiro de piloto:** escolha uma operação de teste e uma conta sem outra concessão equivalente. Confirme que ela não executa a operação antes da ativação, consegue executá-la durante a janela aprovada e volta a não conseguir após a expiração e propagação. Registre os horários e resultados. Só substitua os acessos permanentes após validar também que o menor escopo necessário foi preservado.
+**Pilot:** Choose a test operation and an account without any equivalent grant. Verify that the operation fails before activation, succeeds during the approved window, and fails again after expiration and propagation. Record times and results. Replace standing grants only after confirming that the approved scope was preserved.
 
-## Publicação e proteção dos dados
+## Protect report data
 
-O código e este guia podem ser compartilhados separadamente dos dados coletados. **Não publique os relatórios reais** (HTML, XLSX ou CSV), capturas de tela do ambiente, inventários de grupos, identidades, IDs de tenant nem certificados ou segredos. Para exemplos públicos, use dados fictícios e revise os arquivos selecionados antes do commit. Guarde os relatórios reais em local restrito e aplique a política de retenção da organização.
+Share the code and this guide, **not real tenant reports**. Do not publish HTML, XLSX, CSV, environment screenshots, group inventories, identities, tenant IDs, certificates, or secrets. Use synthetic data for public examples and review staged files before committing. Store real reports in a restricted location and follow your organization's retention policy.
 
-## Referências
+## References
 
-- [Microsoft Entra: conceitos das APIs de PIM](https://learn.microsoft.com/en-us/entra/id-governance/privileged-identity-management/pim-apis)
-- [Microsoft Entra: PIM for Groups e modelos de ativação](https://learn.microsoft.com/en-us/entra/id-governance/privileged-identity-management/concept-pim-for-groups)
-- [Microsoft Entra: planejar uma implantação de PIM](https://learn.microsoft.com/en-us/entra/id-governance/privileged-identity-management/pim-deployment-plan)
-- [Microsoft Defender XDR: ativar Unified RBAC por workload](https://learn.microsoft.com/en-us/defender-xdr/activate-defender-rbac)
-- [Microsoft Graph: atribuições do Unified RBAC do Defender](https://learn.microsoft.com/en-us/graph/api/rbacapplicationmultiple-list-roleassignments?view=graph-rest-beta)
-- [Microsoft Purview: permissões e role groups](https://learn.microsoft.com/en-us/purview/purview-permissions)
+- [Microsoft Entra: PIM API concepts](https://learn.microsoft.com/en-us/entra/id-governance/privileged-identity-management/pim-apis)
+- [Microsoft Entra: PIM for Groups and activation models](https://learn.microsoft.com/en-us/entra/id-governance/privileged-identity-management/concept-pim-for-groups)
+- [Microsoft Entra: plan a PIM deployment](https://learn.microsoft.com/en-us/entra/id-governance/privileged-identity-management/pim-deployment-plan)
+- [Microsoft Defender XDR: activate Unified RBAC by workload](https://learn.microsoft.com/en-us/defender-xdr/activate-defender-rbac)
+- [Microsoft Graph: Defender Unified RBAC assignments](https://learn.microsoft.com/en-us/graph/api/rbacapplicationmultiple-list-roleassignments?view=graph-rest-beta)
+- [Microsoft Purview: permissions and role groups](https://learn.microsoft.com/en-us/purview/purview-permissions)
