@@ -65,11 +65,26 @@ Open PowerShell in the script directory and replace the example values with thos
 
 Exchange Online and Security & Compliance are separate connections, so expect a sign-in for each. Compared with earlier versions, all five workloads and roles without assignments are now included by default.
 
+### Report language
+
+When run interactively, the script asks which language to use:
+
+```text
+Idioma do relatorio / Report language:
+  [1] Portugues
+  [2] English
+```
+
+Use `-Language pt` or `-Language en` to skip the question. App-only (certificate) and non-interactive runs do not ask and default to English. The language applies to the HTML report, worksheet names, column names and values, output file names, and report warnings. Console progress messages stay in English, and role names, descriptions, permissions, and error messages returned by Microsoft are not translated.
+
+In Portuguese, files are named `RelatorioFuncoes_<timestamp>` and worksheets (or CSV suffixes) are `Resumo`, `VisaoPorFuncao`, `Funcoes`, `Membros`, `PorUsuario`, `PIM`, `RegrasPIMGrupos`, `OwnersGrupos`, and `Avisos`. The descriptions below use the English names.
+
 **Tenant check:** the script compares the Exchange and Purview connections with the Graph tenant and skips a workload connected to a different tenant. If it cannot verify the tenant, it collects the data and records a warning; confirm the account before interpreting it. `-UserPrincipalName` applies to interactive Exchange and Purview sign-in only.
 
 | Parameter | When to use it |
 |---|---|
 | `-Workloads` | Run all workloads (the default) or select a subset such as `Entra,Purview`. |
+| `-Language` | `pt` or `en`. Skips the language question. |
 | `-OnlyAssignedRoles` | Omit roles and role groups without members. Role groups whose members could not be read are kept. |
 | `-IncludeEmptyRoles` | Retained for compatibility. Empty roles are included without this option. |
 | `-SkipGroupExpansion` | Inventory direct assignments without enumerating transitive or eligible group members. Standing and eligible counts are then understated. |
