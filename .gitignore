@@ -1,0 +1,8 @@
+# Generated reports contain real tenant data: never commit them
+RolePermissionsReport_*
+
+# Certificates and private keys
+*.pfx
+*.p12
+*.pem
+*.key
